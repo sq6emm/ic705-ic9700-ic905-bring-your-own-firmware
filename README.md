@@ -60,12 +60,70 @@ differ, and both are recovered automatically:
 stream offset and the output length, and decodes the main-CPU image for any radio in
 this family.
 
+## IC-7110 (separate container and codec)
+
+The **IC-7110** (`.dat` magic `DUU\x99`, header `0x79` bytes) uses a different container
+and codec from the IC-705 RZ/A1 family. It is verified byte-for-byte on `7110E102.dat`
+(E) and `7110J102.dat` (J), firmware 3.11. Every payload R1..R5 is protected by two
+reversible stages:
+
+1. **Per-stream plaintext-feedback autokey** — counter stream-relative, constant `0x3b`:
+   `plain[i] = stored[i] XOR ((prev_plain + i + 0x3b) & 0xff)`. The per-stream IV is
+   not stored: it equals the sum of the stream's version-subfield bytes of the header's
+   ASCII version field (e.g. R1 = `sum("3.11-E00") & 0xff` = `0x95`, J's `-J00` → `0x9a`) —
+   the value the radios compute at update time; the decoder derives it and falls back
+   to a validated search.
+2. **Okumura LZSS** — zero-initialized 4096-byte ring, cursor `0xFEE`, **LSB-first**
+   flags, explicit output length, same token format as the RZ/A1 family.
+
+Container: five compressed payloads follow the header, each followed by a `0x100`-byte
+signature slot (DER length byte + DER `SEQUENCE` of two integers, zero padded). After
+R5 are `0x110` zero bytes and a final `0x102`-byte R6 block: ASCII tag `EY` + another
+`0x100`-byte signature slot, ending exactly at EOF. The slots are **verified ECDSA
+secp384r1 signatures over SHA-384**: each stream slot signs that stream's stored bytes,
+and R6 signs the whole file `[0, size-0x100)` — all with one Icom public key embedded
+(identically, E and J) in the console and station firmware, and the radios enforce
+them at update time. They cannot be regenerated without Icom's private key;
+`ic7110_repack.py` preserves them verbatim.
+
+Full field layout, recovered hashes and decoded structure are in
+[`IC7110_DAT_FORMAT.md`](IC7110_DAT_FORMAT.md).
+
+```sh
+python3 ic7110_decode.py 7110E102.dat decoded/7110E102
+python3 ic7110_repack.py 7110E102.dat gps decoded/7110E102/gps.bin modified.dat
+```
+
+Decoded E/J artifacts (raw images, post-autokey `.clear.bin` streams and manifests) are
+in the workspace's `decoded/7110E102/` and `decoded/7110J102/`, named for what each
+stream is: `console` (R1, console MAIN CPU), `maindsp` (R2, console MAIN DSP),
+`station` (R3, station RF CPU), `rfdsp` (R4, station RF DSP/RF FPGA), `gps` (R5).
+R2/R4/R5 are byte-identical between E and J; R1/R3 contain the variant application
+code and R1 embeds two identical TrueType fonts.
+
+**Boot flow (verified against the decoded R1).**  The firmware is *not* executed in place
+from flash: only the vector table and a small boot stub are stored uncompressed.  On reset
+(flash `0x18000000`) the stub is memcpy'd to RAM `0x20004000`, sets up cache/MMU, then an
+Okumura LZSS routine at `0x44dc` decompresses a **nested application blob** (at image
+offset `0x10008`, header `[magic][decompressed-length]`) to **RAM `0x20005000`**, and jumps
+there.  R1 and R3 are firmware images for **two different hardware units** — `console` and
+`station` — each carrying its own application that decompresses to `0x20005000` in its own
+device (they are not A/B variants of a single application).  Within R1's firmware, the
+application source is chosen by a 16-byte `SX4559` signature `memcmp` between the primary
+`0x18010000` and a backup `0x18600000`.  The decompressed application is a full ARM boot
+image (vector table, RAM-handler jump table, reset handler) and carries the bulk of the
+human-readable strings.  For decompiler analysis, the decoder emits **`console.elf`**
+(R1) and **`station.elf`** (R3): entry `0x18000000`, with three RX/no-write sections
+`FLASH @0x18000000`, `BOOT @0x20004000`, `.text @0x20005000`.
+
 ## Tools
 
 | File | Purpose |
 |---|---|
 | `icom_rza1_decode.py` | **Family decoder.** Auto-derives the per-model KEY and domain start, then recovers the main-CPU image + bootstrap for any supported radio (IC-705, IC-9700, …). No per-model configuration. |
 | `ic_rza1_repack.py` | **Re-packer.** LZSS encoder + autokey encoder; re-seals a (modified) main-CPU image into a device-valid IC-705 / IC-9700 `.dat` (valid MD5, same length; blobs chained behind the main stream move with it, fixed-offset content stays put). |
+| `ic7110_decode.py` | **IC-7110 decoder.** Parses the `0x79`-byte header, five signature slots and R6; recovers per-stream autokey IVs and decodes all five LZSS payloads. Writes raw images named for what each stream is — `console` (R1, console MAIN CPU), `maindsp` (R2, console MAIN DSP), `station` (R3, station RF CPU), `rfdsp` (R4, station RF DSP/RF FPGA), `gps` (R5) — plus clear streams and a manifest with fields, hashes, IVs, signatures and embedded fonts. Also locates the nested application blob at `0x10008`, decompresses it to RAM `0x20005000`, and emits decompiler-ready ARM ELFs for the boot images: `console.elf` (R1) and `station.elf` (R3), entry `0x18000000`, sections `FLASH @0x18000000` / `BOOT @0x20004000` / `.text @0x20005000` (all RX, no write). |
+| `ic7110_repack.py` | **IC-7110 re-packer.** Re-compresses/encodes one modified stream (selected by its `Rn` or friendly name), patches header sizes and R1 split fields, and rebuilds the exact payload/slot/R6 layout; preserves signatures and R6 verbatim (regenerating signatures needs Icom's private key). |
 | `ic705_decode.py` | Full IC-705 decode: verify integrity, reverse the autokey, LZSS-decompress every image (main, aux, DSP, WLAN), emit components + minimal ELFs + a manifest. |
 | `ic705.py` | Container-level decompose / rebuild / verify, with MD5 + size-law re-seal (lossless round-trip). |
 | `ic705_codec.py` | Independent Okumura-LZSS decoder / diagnostics (used for cross-checking). |
